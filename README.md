@@ -7,9 +7,29 @@ python3 -B -m skeletal_keyframe_tracks encode input.skr -o clip.skt
 python3 -B -m skeletal_keyframe_tracks verify clip.skt
 python3 -B -m skeletal_keyframe_tracks decode clip.skt -o restored.skr
 python3 -B -m skeletal_keyframe_tracks extract clip.skt --joint 1 --start -20 --end 10 -o slice.skr
+python3 -B -m skeletal_keyframe_tracks edit source.skt --manifest edits.json -o recomposed.skt
 ```
 
 `encode`、`decode`、`verify` 的输入可用 `-` 指定 stdin，管道生产者关闭写端表示 EOF。`extract` 使用稳定的普通文件和半开区间 `[start,end)`，保留完整骨架及其他空轨。端点可取有符号 64 位整数及 `2^63`，反向区间和未知关节报错。成功 JSON 包含 `scope`、`joints`、`frames` 和规范 SKR1 的 `raw_sha256`。局部结果的 `scope` 为 `local`，另有目标 `joint` 和访问 `blocks` 数。该范围覆盖元数据、目录和实际访问块。若需检查余下正文、全包摘要和字典引用覆盖，请执行 `verify`。
+
+## 编辑清单剪辑（edit）
+
+`edit` 按编辑清单把同一份不可变 SKT1 源归档重排成一份完整的新 SKT1 剪辑。源文件在操作期间只读且保持不变，`edit` 必须作用于稳定的普通文件（拒绝 stdin）。清单是零至 256 项请求的 JSON 数组，每项为 `{"joint", "start", "end", "offset"}` 四整数对象；也接受仅含 `{"requests": [...]}` 的单键文档，清单文件可用 `-` 从 stdin 读取。每项选择某一关节上 tick 落在半开区间 `[start,end)` 的关键帧，并将其平移到 `tick + offset`。同一关节可重复出现，请求可重叠、可任意排序。区间端点沿用 `extract` 的取值域，`offset` 取有符号 64 位整数。
+
+输出保留完整原始骨架（含全部空轨），按各轨新 tick 顺序保存，空轨和空剪辑均合法。新位置重合的关键帧仅在通道存在位及所有在场分量完全一致时合并；显式默认值与缺席通道仍按掩码区分，掩码不同即判冲突。任何无法合并的重合都会令整次编辑以 `edit-conflict` 失败且不产出制品。平移后 tick 溢出 i64 报 `tick-overflow`，相邻 tick 差须保持在 `(0, 2^63-1]`，最终制品继续受每轨 8192 帧、全包 131072 帧、2304 块、块载荷 4096 字节及 16 MiB 输入输出等既有限额约束。
+
+校验范围与 `extract` 相同：元数据、目录、索引摘要以及被任一请求区间相交的完整数据块都必须通过现有局部校验；每个不同块只读一次。无关正文的损坏既不妨碍剪辑生成，也不会让源归档被当作通过全量校验（`verify` 仍会拒绝）。任何所选块损坏——即使其中没有关键帧最终进入剪辑——都拒绝交付。成功 JSON 的 `scope` 为 `local`，并附 `requests` 和实际读取的 `blocks` 数。生成的剪辑可直接通过 `verify`、`decode`（恢复逐字节确定的规范 SKR1）和针对移动后任意关节/区间的 `extract`。
+
+Python 入口：
+
+```python
+from skeletal_keyframe_tracks import edit, publish
+report = edit(source_binary_file, [(joint, start, end, offset), ...], target_binary_or_none)
+report = publish('edit', source_binary_file, path, requests=[...])  # 完整发布契约
+```
+
+`target=None` 时只跑完整流程并返回报告、不写字节，便于计量。发布沿用既有锁、`.skt-*.tmp` 暂存、正式全验回读、原子替换和目录同步契约：编辑失败保留旧制品，进程在替换前被终止后重新执行同一命令即可恢复完整结果。
+
 
 ## 字节格式
 
@@ -35,6 +55,9 @@ python3 -B -m skeletal_keyframe_tracks extract clip.skt --joint 1 --start -20 --
 ```sh
 python3 -B -m unittest discover -s tests -v
 python3 -B tools/verify_baseline.py --report-dir /tmp/skt-evidence
+python3 -B tools/verify_edit.py --report-dir /tmp/skt-edit-evidence
 ```
 
 基线在临时源码副本编译和测试。每轮两个实际进程经共同屏障运行三个固定输入的编码、全解码和局部提取，一次预热、三次实测。首版脚本也对三个写 CLI 分别执行替换前强杀、旧文件校验和重新发布。末行 JSON 包含完整测试及子进程输出、输入摘要、执行环境和实测值。`peak_rss` 是六个实测工作进程的最大单进程生命周期峰值，Linux 原值为 KiB，Darwin 从字节换算。可选报告目录保存同一 JSON 和摘要。
+
+`verify_edit.py` 针对编辑清单剪辑：使用固定种子 510673 的三类负载（32 关节、24 条非空轨、每非空轨 193 帧），以关节 1 第 61、71 帧 tick 为区间端点选择关节 1、2、3，并把每个区间放到偏移 0 和 1000000 两处。每类负载由独立子进程每次重新打开源归档，跑一次预热、三次实测，通过可计数的二进制读取端统计实际返回的源归档字节（重复读取同位置也计入，输出与回读不计）。三类的读取上限分别为 4335、6269、15240 字节，剪辑帧数分别为 60、80、48；脚本同时用独立数组预言机核对 SKR1、跑通 `verify`/`decode`/`extract`，并验证目标争用、替换前 SIGKILL 的旧制品保留与重新执行恢复。

@@ -646,6 +646,148 @@ def transfer(mode, source, target=None, receiver=None):
         session.close()
 
 
+def same_pose(a, b):
+    """Coincident frames merge only with equal presence bits and present components."""
+    if a[1] != b[1]:
+        return False
+    for channel in range(2):
+        if a[1] & (1 << channel) and a[2][channel] != b[2][channel]:
+            return False
+    return True
+
+
+def edit(source, requests, target=None):
+    """Build a complete SKT1 clip from an edit manifest of interval requests.
+
+    Each request is ``(joint, start, end, offset)`` selecting the source frames
+    on one track whose ticks lie in the half-open interval ``[start, end)`` and
+    moving them to ``tick + offset``. The full source skeleton is retained.
+    Coincident output frames merge when their masks and all present components
+    are identical; otherwise the whole edit fails with ``edit-conflict``.
+
+    Only metadata, the directory and blocks intersected by a request are read
+    and validated, each distinct block once; unrelated body corruption never
+    blocks delivery.
+    """
+    requests = list(requests)
+    require(len(requests) <= 256, 'edit-manifest')
+    manifest = []
+    for item in requests:
+        require(isinstance(item, (tuple, list)) and len(item) == 4, 'edit-manifest')
+        joint, start, end, offset = item
+        require(all(type(value) is int for value in item), 'edit-manifest')
+        require(MIN_TICK <= start <= end <= MAX_GAP + 1, 'query-range')
+        require(MIN_TICK <= offset <= MAX_GAP, 'tick-overflow')
+        manifest.append((joint, start, end, offset))
+    requests = manifest
+    size = source.seek(0, 2)
+    require(size <= LIMIT, 'input-budget', LIMIT)
+    require(size >= TAIL_SIZE, 'truncated', size)
+    tail_at = size - TAIL_SIZE
+
+    def exact(n):
+        output = bytearray()
+        while len(output) < n:
+            part = source.read(n - len(output))
+            require(part, 'truncated', source.tell())
+            output.extend(part)
+        return bytes(output)
+
+    source.seek(tail_at)
+    tail = exact(TAIL_SIZE)
+    magic, offset_dir, length = TAIL.unpack(tail[:16])
+    require(magic == b'SKTE', 'tail-magic', tail_at)
+    require(12 <= offset_dir < tail_at, 'tail-offset', tail_at + 4)
+    require(length == tail_at - offset_dir, 'tail-length', tail_at + 12)
+    source.seek(0)
+    stream = Stream()
+    stream.bound = offset_dir
+    bones, dictionary = drive(metadata(stream), exact)
+    body_start = stream.pos
+    source.seek(offset_dir)
+    stream.pos, stream.bound, stream.indexing = offset_dir, tail_at, True
+    require(drive(stream.take(1), exact) == b'D', 'directory-tag', offset_dir)
+    tracks, _, _ = drive(directory(stream, bones, dictionary, offset_dir, body_start), exact)
+    require(stream.pos == tail_at, 'directory-length', stream.pos)
+    stream.index.update(tail[:16])
+    require(stream.index.digest() == tail[16:48], 'index-sha256', tail_at + 16)
+    positions = {joint_id: i for i, (joint_id, _) in enumerate(bones)}
+
+    def block_span(entries, start, end):
+        low = bisect_left(entries, start, key=lambda entry: entry[-1])
+        high = bisect_left(entries, end, key=lambda entry: entry[-2]) if start < end else low
+        return low, high
+
+    plan = {}
+    for joint, start, end, _ in requests:
+        require(joint in positions, 'unknown-joint')
+        selected = positions[joint]
+        low, high = block_span(tracks[selected], start, end)
+        plan.setdefault(selected, set()).update(range(low, high))
+
+    staged_blocks = {}
+    blocks_read = 0
+    for selected in sorted(plan):
+        joint = bones[selected][0]
+        entries = tracks[selected]
+        held = {}
+        for number in sorted(plan[selected]):
+            entry = entries[number]
+            source.seek(entry[0])
+            stream.pos = entry[0]
+            stream.bound = entry[0] + entry[1]
+            stream.indexing = False
+            require(drive(stream.take(1), exact) == b'B', 'body-tag', entry[0])
+            _, _, frames = drive(read_block(stream, entry[0], {joint: selected}, None,
+                                            dictionary, None, 0, 0, selected, (number, entry),
+                                            entries[number-1][-1] if number else None), exact)
+            held[number] = frames
+            blocks_read += 1
+        staged_blocks[selected] = held
+
+    output_tracks = [[] for _ in bones]
+    for joint, start, end, shift in requests:
+        selected = positions[joint]
+        entries = tracks[selected]
+        low, high = block_span(entries, start, end)
+        for number in range(low, high):
+            for tick, mask, pose in staged_blocks[selected][number]:
+                if start <= tick < end:
+                    moved = tick + shift
+                    require(MIN_TICK <= moved <= MAX_GAP, 'tick-overflow')
+                    output_tracks[selected].append((moved, mask, pose))
+
+    total = 0
+    clip_tracks = []
+    for selected, gathered in enumerate(output_tracks):
+        gathered.sort(key=lambda frame: frame[0])
+        merged = []
+        for frame in gathered:
+            if merged and merged[-1][0] == frame[0]:
+                require(same_pose(merged[-1], frame), 'edit-conflict')
+                continue
+            if merged:
+                check_gap(merged[-1][0], frame[0], None)
+            merged.append(frame)
+        require(len(merged) <= MAX_TRACK, 'frame-count')
+        total += len(merged)
+        require(total <= MAX_FRAMES, 'frame-count')
+        clip_tracks.append(merged)
+
+    with TemporaryFile() as spool:
+        raw = Output(spool)
+        raw.write(b'SKR1' + pack('<H', len(bones)) + bone_bytes(bones))
+        for merged in clip_tracks:
+            raw.write(pack('<I', len(merged)))
+            for frame in merged:
+                raw.write(frame_bytes(frame))
+        spool.seek(0)
+        out = Output(target)
+        encoded = transfer('encode', spool, out)
+    return dict(scope='local', joints=encoded['joints'], frames=encoded['frames'],
+                raw_sha256=encoded['raw_sha256'], requests=len(requests), blocks=blocks_read)
+
+
 def extract(source, joint, start, end, target=None):
     require(MIN_TICK <= start <= end <= MAX_GAP + 1, 'query-range')
     size = source.seek(0, 2)
