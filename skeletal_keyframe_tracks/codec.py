@@ -7,6 +7,9 @@ from zlib import crc32
 
 LIMIT = 16 << 20
 CHUNK = 64 << 10
+# Fixed ceiling for application memory that holds validated frame-derived
+# records pending post-acceptance replay. Independent of archive length.
+RESTORE_MEM_LIMIT = 64 << 10
 MAX_FRAMES = 131072
 MAX_TRACK = 8192
 MAX_TICKS = 65536
@@ -40,6 +43,76 @@ def write_all(target, data):
         count = target.write(remaining)
         require(isinstance(count, int) and 0 < count <= len(remaining), 'write-progress')
         remaining = remaining[count:]
+
+
+class BlockStore:
+    """Order-preserving holding area for validated wire block records.
+
+    ``verify``/``decode`` must not release raw output before the whole archive
+    is accepted and physical EOF is confirmed, so the exact validated block
+    records are retained and replayed once after ``finish``.  The prefix that
+    fits in ``mem_limit`` logical bytes stays in one application bytearray --
+    a fixed bound independent of archive length -- while only the overflow
+    suffix is appended to one private temporary file.  The file therefore
+    holds the overflow rather than the whole animation, keeping the counted
+    private staging length small on space-constrained stations.
+    """
+
+    def __init__(self, mem_limit=RESTORE_MEM_LIMIT):
+        self.mem = bytearray()
+        self.mem_limit = mem_limit
+        self.file = None
+        self.file_bytes = 0
+        self.peak_mem = 0
+        self.peak_file = 0
+
+    def append(self, record):
+        if self.file is None and len(self.mem) + len(record) <= self.mem_limit:
+            self.mem.extend(record)
+            if len(self.mem) > self.peak_mem:
+                self.peak_mem = len(self.mem)
+            return
+        if self.file is None:
+            self.file = TemporaryFile()
+        write_all(self.file, record)
+        self.file_bytes += len(record)
+        if self.file_bytes > self.peak_file:
+            self.peak_file = self.file_bytes
+
+    def _exact(self, count):
+        chunks = []
+        while count:
+            part = self.file.read(count)
+            if not part:
+                raise CodecError('section-length')
+            chunks.append(part)
+            count -= len(part)
+        return b''.join(chunks)
+
+    def records(self):
+        data = bytes(self.mem)
+        pos = 0
+        while pos < len(data):
+            length = HEAD.unpack(data[pos:pos + HEAD.size])[4]
+            size = HEAD.size + length + 4
+            yield data[pos:pos + size]
+            pos += size
+        if self.file is None:
+            return
+        self.file.seek(0)
+        while True:
+            header = self.file.read(HEAD.size)
+            if not header:
+                return
+            require(len(header) == HEAD.size, 'section-length')
+            length = HEAD.unpack(header)[4]
+            yield header + self._exact(length + 4)
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+        self.mem.clear()
 
 
 class Output:
@@ -359,7 +432,8 @@ def read_block(source, start, joint_positions, tracks, dictionary, used, total, 
     entry = start, HEAD.size + length + 4, count, frames[0][0], frames[-1][0]
     if expected is not None:
         require(entry == expected[1], 'block-directory', start)
-    return track, entry, frames
+    record = header + payload + pack('<I', checksum)
+    return track, entry, frames, record
 
 
 def directory(source, bones, dictionary, start, body_start, actual=None):
@@ -473,7 +547,7 @@ def encode_stream(source, spool, target, emit):
     return dict(scope='full', joints=len(bones), frames=total, raw_sha256=source.wire.hexdigest())
 
 
-def decode_stream(source, spool, target, emit):
+def decode_stream(source, store, target, emit):
     bones, dictionary = yield from metadata(source)
     emit('skeleton', bones)
     body_start = source.pos
@@ -492,11 +566,13 @@ def decode_stream(source, spool, target, emit):
             source.index.update(tag)
             break
         require(tag == b'B', 'body-tag', start)
-        track, entry, frames = yield from read_block(source, start, positions, tracks, dictionary,
-                                                     used, total, blocks, track)
+        track, entry, frames, record = yield from read_block(source, start, positions, tracks,
+                                                              dictionary, used, total, blocks, track)
         size = sum(9 + 12*(frame[1] & 1) + 8*((frame[1] >> 1) & 1) for frame in frames)
         require(raw_base + staged_bytes + size <= LIMIT, 'output-budget', start)
-        write_all(spool, b''.join(map(frame_bytes, frames)))
+        # Retain the validated wire record instead of the whole raw animation;
+        # it is replayed to materialize SKR1 only after acceptance and EOF.
+        store.append(record)
         staged_bytes += size
         tracks[track].append(entry)
         total += len(frames)
@@ -516,17 +592,26 @@ def decode_stream(source, spool, target, emit):
     require((yield from source.take(32)) == wire_digest, 'wire-sha256', tail_at + 48)
     require(all(used), 'unused-dictionary', 6)
     yield from source.eof()
-    spool.seek(0)
+    # Whole package accepted and physical EOF confirmed: emit the canonical
+    # SKR1 by replaying the retained block records in arrival (track) order.
     raw = Output(target)
     raw.write(raw_header)
-    # Stage boundaries follow frame counts, even when empty tracks intervene.
-    for count in counts:
+    previous = [None] * len(bones)
+    records = store.records()
+    for track_index, count in enumerate(counts):
         raw.write(pack('<I', count))
-        for _ in range(count):
-            head = spool.read(9)
-            mask = head[8]
-            size = 12*(mask & 1) + 8*((mask >> 1) & 1)
-            raw.write(head + spool.read(size))
+        consumed = 0
+        while consumed < count:
+            record = next(records)
+            block_count = HEAD.unpack(record[:HEAD.size])[3]
+            payload_length = HEAD.unpack(record[:HEAD.size])[4]
+            payload = record[HEAD.size:HEAD.size + payload_length]
+            frames = parse_payload(payload, 0, block_count, dictionary,
+                                   previous[track_index], None)
+            for frame in frames:
+                raw.write(frame_bytes(frame))
+            previous[track_index] = frames[-1][0]
+            consumed += block_count
     return report(raw, bones, total)
 
 
@@ -574,7 +659,10 @@ class Session:
         self.partial = bytearray()
         self.finished = False
         self.failed = True
-        self.spool = TemporaryFile()
+        # Encode still linear-scans raw frames into a spool for dictionary
+        # sorting and block re-read. Decode retains bounded validated block
+        # records in a BlockStore instead of an unbounded raw-frame spool.
+        self.spool = TemporaryFile() if self.mode == 'encode' else BlockStore()
         function = encode_stream if self.mode == 'encode' else decode_stream
         self.parser = function(self.source, self.spool, target, self._emit)
         self.wanted = next(self.parser)
@@ -696,7 +784,7 @@ def extract(source, joint, start, end, target=None):
             stream.bound = entry[0] + entry[1]
             stream.indexing = False
             require(drive(stream.take(1), exact) == b'B', 'body-tag', entry[0])
-            _, _, frames = drive(read_block(stream, entry[0], {joint: selected},
+            _, _, frames, _record = drive(read_block(stream, entry[0], {joint: selected},
                                            None, dictionary, None, 0, 0, selected,
                                            (number, entry), entries[number-1][-1] if number else None), exact)
             for frame in frames:
