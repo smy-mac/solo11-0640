@@ -6,7 +6,7 @@ import select
 import stat
 from hashlib import sha256
 
-from .codec import CHUNK, CodecError, Output, extract, require, transfer
+from .codec import CHUNK, CodecError, Output, extract, require, sample, transfer
 
 
 def identity(info):
@@ -31,8 +31,8 @@ def barrier():
         require(ready and os.read(release, 1) == b'+', 'barrier-timeout')
 
 
-def publish(mode, source, path, *, joint=None, start=None, end=None):
-    require(mode in ('encode', 'decode', 'extract'), 'mode')
+def publish(mode, source, path, *, joint=None, start=None, end=None, joints=None, ticks=None):
+    require(mode in ('encode', 'decode', 'extract', 'sample'), 'mode')
     path = Path(path)
     prefix = '.skt-' + sha256(os.fsencode(path.name)).hexdigest()
     require(not path.name.startswith('.skt-'), 'reserved-target')
@@ -70,13 +70,21 @@ def publish(mode, source, path, *, joint=None, start=None, end=None):
                     if mode == 'extract':
                         require(stat.S_ISREG(source_info.st_mode), 'source-type')
                         result = extract(source, joint, start, end, output)
+                    elif mode == 'sample':
+                        require(stat.S_ISREG(source_info.st_mode), 'source-type')
+                        result = sample(source, joints, ticks, output)
                     else:
                         result = transfer(mode, source, output)
                     staged.flush()
                     staged.seek(0)
-                    if mode == 'encode':
+                    if mode in ('encode', 'sample'):
                         verified = transfer('decode', staged)
-                        require(verified == result, 'readback')
+                        if mode == 'encode':
+                            require(verified == result, 'readback')
+                        else:
+                            require(verified['raw_sha256'] == result['raw_sha256']
+                                    and verified['joints'] == result['joints']
+                                    and verified['frames'] == result['frames'], 'readback')
                     else:
                         readback = Output(None)
                         while data := staged.read(CHUNK):

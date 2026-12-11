@@ -1,5 +1,5 @@
 """Bounded SKR1/SKT1 codecs. Events are synchronous and block-validated."""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from hashlib import sha256
 from struct import Struct, pack, unpack
 from tempfile import TemporaryFile
@@ -220,9 +220,10 @@ def metadata(source):
             require(gap > 0, 'dictionary-order', start)
             dictionary.append(dictionary[-1] + gap)
     start = source.pos
-    extensions((yield from source.take(extra)), start)
+    extra = yield from source.take(extra)
+    extensions(extra, start)
     source.indexing = False
-    return bones, dictionary
+    return bones, dictionary, extra
 
 
 def frame_bytes(frame):
@@ -474,7 +475,7 @@ def encode_stream(source, spool, target, emit):
 
 
 def decode_stream(source, spool, target, emit):
-    bones, dictionary = yield from metadata(source)
+    bones, dictionary, _ = yield from metadata(source)
     emit('skeleton', bones)
     body_start = source.pos
     positions = {joint: i for i, (joint, _) in enumerate(bones)}
@@ -670,7 +671,7 @@ def extract(source, joint, start, end, target=None):
     source.seek(0)
     stream = Stream()
     stream.bound = offset
-    bones, dictionary = drive(metadata(stream), exact)
+    bones, dictionary, _ = drive(metadata(stream), exact)
     body_start = stream.pos
     source.seek(offset)
     stream.pos, stream.bound, stream.indexing = offset, tail_at, True
@@ -715,3 +716,174 @@ def extract(source, joint, start, end, target=None):
                 while data := spool.read(CHUNK):
                     raw.write(data)
     return report(raw, bones, count, 'local', joint=joint, blocks=high-low)
+
+
+def write_sample_pack(bones, dictionary, extra, tracks, target):
+    """Emit a fresh SKT1 for sampled tracks; every other track stays empty."""
+    output = Output(target)
+    index = sha256()
+    total = sum(map(len, tracks))
+    require(len(dictionary) <= MAX_TICKS and total <= MAX_FRAMES, 'output-budget')
+    header = b'SKT1' + pack('<HIH', len(bones), len(dictionary), len(extra)) + bone_bytes(bones)
+    output.write(header)
+    index.update(header)
+    if dictionary:
+        data = pack('<q', dictionary[0])
+        output.write(data)
+        index.update(data)
+        for a, b in zip(dictionary, dictionary[1:]):
+            require(0 < b - a <= MAX_GAP, 'tick-gap')
+            data = uleb(b - a)
+            output.write(data)
+            index.update(data)
+    output.write(extra)
+    index.update(extra)
+    positions = {tick: i for i, tick in enumerate(dictionary)}
+    entries_per_track = []
+    blocks = 0
+    for joint, frames in ((bone[0], track) for bone, track in zip(bones, tracks)):
+        entries = []
+        for number, first in enumerate(range(0, len(frames), 64)):
+            chunk = frames[first:first+64]
+            data = make_block(joint, number, chunk, positions)
+            entries.append((output.size, len(data), len(chunk), chunk[0][0], chunk[-1][0]))
+            output.write(data)
+            blocks += 1
+        entries_per_track.append(entries)
+    require(blocks <= MAX_BLOCKS, 'block-budget')
+    start = output.size
+    output.write(b'D')
+    index.update(b'D')
+    for count, entries in zip(map(len, tracks), entries_per_track):
+        data = pack('<IH', count, len(entries)) + b''.join(ENTRY.pack(*item) for item in entries)
+        output.write(data)
+        index.update(data)
+    tail = TAIL.pack(b'SKTE', start, output.size - start)
+    index.update(tail)
+    output.write(tail + index.digest())
+    output.write(output.hash.digest())
+    return total
+
+
+def sample(source, joints, ticks, target=None):
+    """Resample selected joints at arbitrary ticks into a standalone SKT1.
+
+    Only metadata, the directory and the blocks needed to source each pose
+    are read and validated; corrupt blocks outside that local set do not
+    affect the result.
+    """
+    ticks = list(ticks)
+    joints = list(joints)
+    require(ticks and len(ticks) <= 256, 'query-size')
+    require(all(type(tick) is int and MIN_TICK <= tick <= MAX_GAP for tick in ticks), 'tick-range')
+    require(len(set(ticks)) == len(ticks), 'query-duplicate')
+    require(joints and all(type(joint) is int for joint in joints)
+            and len(set(joints)) == len(joints), 'query-joints')
+    size = source.seek(0, 2)
+    require(size <= LIMIT, 'input-budget', LIMIT)
+    require(size >= TAIL_SIZE, 'truncated', size)
+    tail_at = size - TAIL_SIZE
+
+    def exact(n):
+        output = bytearray()
+        while len(output) < n:
+            part = source.read(n - len(output))
+            require(part, 'truncated', source.tell())
+            output.extend(part)
+        return bytes(output)
+
+    source.seek(tail_at)
+    tail = exact(TAIL_SIZE)
+    magic, offset, length = TAIL.unpack(tail[:16])
+    require(magic == b'SKTE', 'tail-magic', tail_at)
+    require(12 <= offset < tail_at, 'tail-offset', tail_at + 4)
+    require(length == tail_at - offset, 'tail-length', tail_at + 12)
+    source.seek(0)
+    stream = Stream()
+    stream.bound = offset
+    bones, dictionary, extra = drive(metadata(stream), exact)
+    body_start = stream.pos
+    source.seek(offset)
+    stream.pos, stream.bound, stream.indexing = offset, tail_at, True
+    require(drive(stream.take(1), exact) == b'D', 'directory-tag', offset)
+    directory_tracks, _, _ = drive(directory(stream, bones, dictionary, offset, body_start), exact)
+    require(stream.pos == tail_at, 'directory-length', stream.pos)
+    stream.index.update(tail[:16])
+    require(stream.index.digest() == tail[16:48], 'index-sha256', tail_at + 16)
+    positions = {joint_id: i for i, (joint_id, _) in enumerate(bones)}
+    for joint in joints:
+        require(joint in positions, 'unknown-joint')
+    ordered_ticks = sorted(set(ticks))
+    result_tracks = [[] for _ in bones]
+    accessed = 0
+
+    def load_block(track_index, number, entry):
+        source.seek(entry[0])
+        stream.pos = entry[0]
+        stream.bound = entry[0] + entry[1]
+        stream.indexing = False
+        require(drive(stream.take(1), exact) == b'B', 'body-tag', entry[0])
+        _, _, frames = drive(
+            read_block(stream, entry[0], {bones[track_index][0]: track_index}, None, dictionary,
+                       None, 0, 0, track_index, (number, entry),
+                       directory_tracks[track_index][number-1][-1] if number else None), exact)
+        return frames
+
+    for joint in joints:
+        track_index = positions[joint]
+        entries = directory_tracks[track_index]
+        decoded = {}
+
+        def frames_of(number):
+            if number not in decoded:
+                decoded[number] = load_block(track_index, number, entries[number])
+            return decoded[number]
+
+        for tick in ordered_ticks:
+            anchor = bisect_right(entries, tick, key=lambda entry: entry[4])
+            latest = {}
+            if anchor < len(entries):
+                block_frames = frames_of(anchor)
+                for frame in block_frames:
+                    if frame[0] > tick:
+                        break
+                    for channel in range(2):
+                        if frame[1] & (1 << channel):
+                            latest[channel] = frame[2][channel]
+            if anchor:
+                block_number = anchor - 1
+                while block_number >= 0 and len(latest) < 2:
+                    block_frames = frames_of(block_number)
+                    for frame in reversed(block_frames):
+                        for channel in range(2):
+                            if channel not in latest and frame[1] & (1 << channel):
+                                latest[channel] = frame[2][channel]
+                    block_number -= 1
+            mask = sum(1 << channel for channel in latest)
+            pose = [list(DEFAULT[channel]) for channel in range(2)]
+            for channel, value in latest.items():
+                pose[channel] = list(value)
+            result_tracks[track_index].append(
+                (tick, mask, (tuple(pose[0]), tuple(pose[1]))))
+        accessed += len(decoded)
+    total = write_sample_pack(bones, ordered_ticks, extra, result_tracks, target)
+    raw = Output(None)
+    raw_header = b'SKR1' + pack('<H', len(bones)) + bone_bytes(bones)
+    with TemporaryFile() as spool:
+        staged_bytes = 0
+        for track in result_tracks:
+            for frame in track:
+                data = frame_bytes(frame)
+                require(staged_bytes + len(data) + len(raw_header) + 4*len(bones) <= LIMIT,
+                        'output-budget')
+                write_all(spool, data)
+                staged_bytes += len(data)
+        raw.write(raw_header)
+        spool.seek(0)
+        for track in result_tracks:
+            raw.write(pack('<I', len(track)))
+            for _ in track:
+                head = spool.read(9)
+                mask = head[8]
+                raw.write(head + spool.read(12*(mask & 1) + 8*((mask >> 1) & 1)))
+    return report(raw, bones, total, 'local', selected=joints, blocks=accessed)

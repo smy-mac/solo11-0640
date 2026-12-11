@@ -22,7 +22,7 @@ def open_input(path):
 def main(argv=None):
     cli = argparse.ArgumentParser()
     commands = cli.add_subparsers(dest='mode', required=True)
-    for name in ('encode', 'decode', 'verify', 'extract'):
+    for name in ('encode', 'decode', 'verify', 'extract', 'sample'):
         command = commands.add_parser(name)
         command.add_argument('input')
         if name != 'verify':
@@ -30,10 +30,13 @@ def main(argv=None):
         if name == 'extract':
             for arg in ('joint', 'start', 'end'):
                 command.add_argument('--' + arg, type=int, required=True)
+        if name == 'sample':
+            command.add_argument('--joint', type=int, action='append', required=True)
+            command.add_argument('--tick', type=int, action='append', required=True)
     args = cli.parse_args(argv)
     try:
         if args.input == '-':
-            require(args.mode != 'extract', 'source-type')
+            require(args.mode not in ('extract', 'sample'), 'source-type')
             source = nullcontext(sys.stdin.buffer.raw)
         else:
             source = open_input(args.input)
@@ -43,6 +46,8 @@ def main(argv=None):
             elif args.mode == 'extract':
                 result = publish('extract', stream, args.o, joint=args.joint,
                                  start=args.start, end=args.end)
+            elif args.mode == 'sample':
+                result = publish('sample', stream, args.o, joints=args.joint, ticks=args.tick)
             else:
                 result = publish(args.mode, stream, args.o)
         print(json.dumps(result, sort_keys=True))
